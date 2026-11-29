@@ -1248,3 +1248,21 @@ def test_receipt_checkpoints_are_bounded_and_deferred_batches_replay(lab, monkey
         assert paths.reader_state.read_bytes() != cursor
     finally:
         resumed.close()
+
+
+def test_clean_batches_checkpoint_immediately_for_package_rollback(lab):
+    paths = lab()
+    clock = FakeClock(T0)
+    paths.access_log.touch()
+    running = service.Service(paths, clock=clock)
+    try:
+        assert running.step() == 0
+        for index in range(2):
+            clock.advance(SECOND)
+            with paths.access_log.open("ab") as stream:
+                stream.write(nginx_emu.line(ts_ms=clock.now, rid=f"{index + 1:032x}"))
+            assert running.step() == 1
+            state = json.loads(paths.reader_state.read_bytes())
+            assert state["offset"] == paths.access_log.stat().st_size
+    finally:
+        running.close()

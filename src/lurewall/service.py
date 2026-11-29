@@ -99,7 +99,6 @@ class Service:
         self._operator_dir = paths.operator_dir
         self._clock = clock
         self._next_unblock_ms = 0
-        self._last_checkpoint: int | None = None
         self._batch_handled = False
         if self._operator_dir is not None:
             validate_control_dir(self._operator_dir)
@@ -198,12 +197,8 @@ class Service:
         # Saved only after the records were dealt with: after a crash they are
         # read again, never skipped.
         self._batch_handled = True
-        now = self._clock()
-        if (
-            self._last_checkpoint is None or not 0 <= now - self._last_checkpoint < 5_000
-        ) and self.engine.commit_batch():
+        if self.engine.commit_batch():
             self.reader.commit()
-            self._last_checkpoint = now
         self.engine.tick()
         self.events.tick()
         if self.telemetry is not None:
