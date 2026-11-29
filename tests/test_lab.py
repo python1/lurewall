@@ -305,6 +305,28 @@ def run(case, start, end, source="192.0.2.177", **extra):
 def evaluate(tmp_path, key, events, runs):
     clock = FakeClock(T0)
     log = tmp_path / "events.log"
+    # Match the request-linked records produced by the real collector and engine.
+    linked = {
+        "behavior_signal",
+        "canary_hit",
+        "attack_signal",
+        "decision",
+        "cross_site",
+        "would_block",
+        "canary_relayed",
+        "block",
+    }
+    events = [
+        (
+            at,
+            kind,
+            source,
+            {"request_id": f"{n:032x}", "line": f"{n:064x}", **detail}
+            if kind in linked
+            else detail,
+        )
+        for n, (at, kind, source, detail) in enumerate(events, 1)
+    ]
     write_log(log, key, events, clock)
     entries = results.read_entries(log, key.public_key_hex, 10**6)
     return results.evaluate(entries, runs)
@@ -342,16 +364,16 @@ def test_events_from_other_sources_or_times_are_not_counted(tmp_path, key):
         (T0 + 30 * 60_000, "block", MACHINE_A, {}),
     ]
     (result,) = evaluate(tmp_path, key, events, [run(20, T0 + 1_000, T0 + 9_000)])
-    assert result.verdict == results.PASS and result.counts["block"] == 0
+    assert result.verdict == results.INSUFFICIENT and result.counts["block"] == 0
 
 
-def test_rolled_up_hits_count_and_count_as_counted(tmp_path, key):
+def test_rolled_up_hits_leave_counted_status_unknown(tmp_path, key):
     events = [
         (T0 + 1_000, "cross_site", MACHINE_A, {}),
         (T0 + 2_000, "rollup", MACHINE_A, {"of": "canary_hit", "key": "x", "count": 3}),
     ]
     (result,) = evaluate(tmp_path, key, events, [run(8, T0, T0 + 5_000)])
-    assert result.counts["canary_hit"] == 3 and result.verdict == results.FAIL
+    assert result.counts["canary_hit"] == 3 and result.verdict == results.INSUFFICIENT
 
 
 def test_case_verdicts(tmp_path, key):
@@ -365,7 +387,7 @@ def test_case_verdicts(tmp_path, key):
     assert one(1, [hit, (T0 + 2_000, "would_block", MACHINE_A, {})]).verdict == results.FAIL
     assert one(3, [sig]).verdict == results.PASS
     assert one(3, [sig, hit]).verdict == results.FAIL
-    assert one(4, []).verdict == results.PASS
+    assert one(4, []).verdict == results.INSUFFICIENT
     assert one(4, [sig]).verdict == results.FAIL
     allow = (T0 + 1_000, "would_block", MACHINE_A, {"reason": "allowlisted"})
     assert one(7, [allow]).verdict == results.PASS
@@ -386,20 +408,26 @@ def test_case_verdicts(tmp_path, key):
         == "pass"
     )
     assert one(5, []).verdict == results.RECORD
-    assert one(14, [], part="backlog").verdict == results.PASS
+    assert one(14, [], part="backlog").verdict == results.INSUFFICIENT
     assert one(14, [(T0 + 1_000, "block", MACHINE_A, {})], part="backlog").verdict == results.FAIL
 
 
 def test_case_2_needs_a_block_and_its_expiry_unless_in_dry_run(tmp_path, key):
     enforcing = (T0 - 10, "service_started", None, {"dry_run": False, "adapter": "nftables"})
-    block = (T0 + 1_000, "block", MACHINE_A, {})
-    expired = (T0 + 6 * 60_000, "block_expired", MACHINE_A, {})
+    expiry = T0 + 6 * 60_000
+    block = (
+        T0 + 1_000,
+        "block",
+        MACHINE_A,
+        {"applied": True, "observed": "present", "expiry_ms": expiry},
+    )
+    expired = (expiry, "block_expired", MACHINE_A, {"observed": "absent", "expiry_ms": expiry})
     (both,) = evaluate(tmp_path, key, [enforcing, block, expired], [run(2, T0, T0 + 5_000)])
     assert both.verdict == results.PASS
     (no_expiry,) = evaluate(tmp_path / "a", key, [enforcing, block], [run(2, T0, T0 + 5_000)])
-    assert no_expiry.verdict == results.FAIL
+    assert no_expiry.verdict == results.INSUFFICIENT
     dry = (T0 - 10, "service_started", None, {"dry_run": True, "adapter": "log-only"})
-    would = (T0 + 1_000, "would_block", MACHINE_A, {})
+    would = (T0 + 1_000, "would_block", MACHINE_A, {"reason": "dry_run"})
     (rehearsal,) = evaluate(tmp_path / "b", key, [dry, would], [run(2, T0, T0 + 5_000)])
     assert rehearsal.verdict == results.PASS and "dry-run" in rehearsal.why
 
@@ -983,3 +1011,54 @@ def test_case_21_requires_the_expected_signed_relay_and_both_lab_probes(tmp_path
         )
     ):
         assert evaluate(tmp_path / str(i), key, stream, [record])[0].verdict == expected
+
+
+@pytest.mark.parametrize(
+    "applied,observed", [(False, "present"), (True, "unknown"), (True, "absent")]
+)
+def test_enforcement_requires_acknowledgement_and_live_readback(tmp_path, key, applied, observed):
+    events = [
+        (T0, "service_started", None, {"dry_run": False}),
+        (
+            T0 + 1,
+            "block",
+            MACHINE_A,
+            {"applied": applied, "observed": observed, "expiry_ms": T0 + 500},
+        ),
+        (T0 + 500, "block_expired", MACHINE_A, {"observed": "absent", "expiry_ms": T0 + 500}),
+    ]
+    assert evaluate(tmp_path, key, events, [run(2, T0, T0 + 10)])[0].verdict == results.INSUFFICIENT
+
+
+def test_retry_and_removal_must_match_the_same_restriction(tmp_path, key):
+    expiry = T0 + 500
+    events = [
+        (T0, "service_started", None, {"dry_run": False}),
+        (T0 + 1, "block", MACHINE_A, {"applied": False, "expiry_ms": expiry}),
+        (
+            T0 + 2,
+            "block_applied",
+            MACHINE_A,
+            {"applied": True, "observed": "present", "expiry_ms": expiry},
+        ),
+        (expiry, "block_expired", MACHINE_A, {"observed": "absent", "expiry_ms": expiry + 1}),
+    ]
+    record = run(2, T0, T0 + 10)
+    assert evaluate(tmp_path, key, events, [record])[0].verdict == results.INSUFFICIENT
+    events[-1][-1]["expiry_ms"] = expiry
+    assert evaluate(tmp_path / "matching", key, events, [record])[0].verdict == results.PASS
+
+
+def test_same_source_runs_need_exclusive_evidence(tmp_path, key):
+    ids = ["1" * 32, "2" * 32]
+    events = [(T0, "behavior_signal", MACHINE_A, {"request_id": rid}) for rid in ids]
+    rows = [run(4, T0, T0 + 10) for _ in ids]
+    ambiguous = evaluate(tmp_path, key, events, rows)
+    assert all(r.verdict == results.AMBIGUOUS and not r.counts for r in ambiguous)
+    for row, rid in zip(rows, ids, strict=True):
+        row["request_ids"] = [rid]
+    resolved = evaluate(tmp_path / "resolved", key, events, rows)
+    assert [r.consumed for r in resolved] == [{ids[0]}, {ids[1]}]
+    assert all(r.verdict == results.PASS for r in resolved)
+    rows[0]["request_ids"].append("3" * 32)
+    assert evaluate(tmp_path / "incomplete", key, events, rows)[0].verdict == results.INSUFFICIENT

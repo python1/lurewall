@@ -17,7 +17,8 @@ from __future__ import annotations
 import csv
 import io
 import json
-from collections import Counter
+import re
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,6 +35,9 @@ DEFAULT_GRACE_MS = 2 * 60_000  # roll-up window plus reader lag
 LONG_GRACE_MS = 20 * 60_000  # cases that end with a block expiring
 LONG_GRACE_CASES = frozenset({2, 7, 11, 14, 18, 20})
 ACTS = ("block", "would_block")
+
+INSUFFICIENT = "insufficient evidence"
+AMBIGUOUS = "ambiguous"
 
 PASS, FAIL, RECORD, LIMIT = "pass", "fail", "record", "known limit"
 
@@ -100,6 +104,10 @@ class RunResult:
     would_reasons: Counter = field(default_factory=Counter)  # why a would_block was not a block
     signal_keys: set = field(default_factory=set)
     matching_relay: bool = False
+    consumed: set[str] = field(default_factory=set)
+    confirmed: set[int] = field(default_factory=set)
+    removed: set[int] = field(default_factory=set)
+    unclassified_hits: int = 0
     counted_hits: int = 0
     dry_run: bool | None = None
     verdict: str = RECORD
@@ -122,23 +130,55 @@ def _dry_run_at(entries: list[Entry], start: int, end: int) -> bool | None:
 
 def _collect(result: RunResult, entries: list[Entry]) -> None:
     run = result.run
-    try:
-        source = source_key(run["source"])
-    except ValueError:
-        result.verdict, result.why = FAIL, "ledger source is not an address"
-        return
-    grace = LONG_GRACE_MS if run["case"] in LONG_GRACE_CASES else DEFAULT_GRACE_MS
-    start, end = run["started_ms"] - EARLY_MS, run["ended_ms"] + grace
+    source = source_key(run["source"])
+    decisions = set()
     for item in entries:
-        if item.source != source or not start <= item.ts <= end:
-            continue
+        rid = item.detail.get("request_id")
+        line = item.detail.get("line")
+        if (
+            isinstance(rid, str)
+            and re.fullmatch(r"[a-f0-9]{32}", rid)
+            and isinstance(line, str)
+            and re.fullmatch(r"[a-f0-9]{64}", line)
+            and (
+                run.get("request_ids")
+                or run["started_ms"] - EARLY_MS <= item.ts <= run["ended_ms"] + EARLY_MS
+            )
+        ):
+            result.consumed.add(rid)
+        expiry = item.detail.get("expiry_ms")
+        if type(expiry) is int:
+            if (
+                (
+                    item.type == "block"
+                    or (item.type == "block_intent" and item.detail.get("action") == "block")
+                )
+                and isinstance(rid, str)
+                and rid in result.consumed
+            ):
+                decisions.add(expiry)
+            if (
+                item.type in {"block", "block_applied", "block_restored"}
+                and expiry in decisions
+                and item.ts < expiry
+                and item.detail.get("applied") is True
+                and item.detail.get("observed") == "present"
+            ):
+                result.confirmed.add(expiry)
+            if (
+                item.type == "block_expired"
+                and item.detail.get("observed") == "absent"
+                and expiry in result.confirmed
+                and item.ts >= expiry
+            ):
+                result.removed.add(expiry)
         kind, weight = item.type, 1
         if kind == "rollup":
             kind = str(item.detail.get("of", "rollup"))
             count = item.detail.get("count")
             weight = count if type(count) is int and count > 0 else 1
             if kind == "canary_hit":
-                result.counted_hits += weight  # a roll-up cannot show counted: assume it was
+                result.unclassified_hits += weight
         result.counts[kind] += weight
         if run["case"] == 21 and item.type == "canary_relayed":
             expected = run.get("expected_issuer")
@@ -163,14 +203,13 @@ def _collect(result: RunResult, entries: list[Entry]) -> None:
         if item.type == "attack_signal" or (item.type == "rollup" and kind == "attack_signal"):
             key = item.detail.get("signal", item.detail.get("key"))
             result.signal_keys.add(str(key))
-    result.dry_run = _dry_run_at(entries, run["started_ms"], run["ended_ms"])
 
 
 def _judge(result: RunResult) -> None:
     run, t = result.run, result.counts
     case = run["case"]
-    acted = t["block"] + t["would_block"]
-    enforced = t["block"]
+    enforced = t["block"] + t["block_applied"] + t["block_restored"]
+    acted = enforced + t["would_block"]
 
     def verdict(ok: bool, why: str) -> None:
         result.verdict, result.why = (PASS if ok else FAIL), why
@@ -178,13 +217,20 @@ def _judge(result: RunResult) -> None:
     if case == 1:
         verdict(acted == 0, f"{t['canary_hit']} canary hits, {acted} block or would_block")
     elif case in (2, 11):
-        if result.dry_run:
-            verdict(t["would_block"] >= 1, "dry-run: would_block expected")
-        else:
+        if result.dry_run is True:
             verdict(
-                enforced >= 1 and (case == 11 or t["block_expired"] >= 1),
-                f"{enforced} block, {t['block_expired']} block_expired",
+                result.would_reasons["dry_run"] >= 1 and enforced == 0,
+                "dry-run policy decision required",
             )
+        elif result.dry_run is None:
+            result.verdict, result.why = INSUFFICIENT, "service mode is unknown"
+        elif result.confirmed and (case == 11 or result.removed):
+            verdict(
+                True,
+                "applied and independently observed" + ("; expiry observed" if case == 2 else ""),
+            )
+        else:
+            result.verdict, result.why = INSUFFICIENT, "missing confirmed application or removal"
     elif case == 3:
         verdict(
             t["attack_signal"] >= 1 and t["canary_hit"] == 0 and acted == 0,
@@ -219,7 +265,7 @@ def _judge(result: RunResult) -> None:
             result.matching_relay
             and probe_keys <= result.signal_keys
             and result.counted_hits == 0
-            and acted + t["block_applied"] == 0,
+            and acted == 0,
             f"matching relay {result.matching_relay}, "
             f"{len(probe_keys & result.signal_keys)} of two lab probes, {acted} decisions",
         )
@@ -260,13 +306,59 @@ def _judge(result: RunResult) -> None:
 
 
 def evaluate(entries: list[Entry], runs: list[dict]) -> list[RunResult]:
-    results = []
-    for run in runs:
-        result = RunResult(run)
-        _collect(result, entries)
-        if result.verdict != FAIL:
-            _judge(result)
-        results.append(result)
+    results = [RunResult(run) for run in runs]
+    windows = defaultdict(list)
+    assigned = defaultdict(list)
+    for i, result in enumerate(results):
+        run = result.run
+        try:
+            source = source_key(run["source"])
+        except ValueError:
+            result.verdict, result.why = FAIL, "ledger source is not an address"
+            continue
+        ids = run.get("request_ids")
+        if ids is not None and (
+            not isinstance(ids, list)
+            or not ids
+            or any(not isinstance(r, str) or not re.fullmatch(r"[a-f0-9]{32}", r) for r in ids)
+        ):
+            result.verdict, result.why = FAIL, "invalid run request IDs"
+            continue
+        grace = LONG_GRACE_MS if run["case"] in LONG_GRACE_CASES else DEFAULT_GRACE_MS
+        windows[source].append(
+            (i, run["started_ms"] - EARLY_MS, run["ended_ms"] + grace, set(ids or ()))
+        )
+        result.dry_run = _dry_run_at(entries, run["started_ms"], run["ended_ms"])
+
+    for item in entries:
+        rid = item.detail.get("request_id")
+        candidates = [
+            i
+            for i, start, end, ids in windows.get(item.source, ())
+            if start <= item.ts <= end and (not ids or not isinstance(rid, str) or rid in ids)
+        ]
+        if len(candidates) == 1:
+            assigned[candidates[0]].append(item)
+        elif candidates:
+            for i in candidates:
+                results[i].verdict, results[i].why = (
+                    AMBIGUOUS,
+                    "overlapping source and event window",
+                )
+
+    for i, result in enumerate(results):
+        if result.verdict == FAIL:
+            continue
+        _collect(result, assigned[i])
+        if result.verdict == AMBIGUOUS:
+            continue
+        _judge(result)
+        if result.verdict == PASS:
+            expected = set(result.run.get("request_ids", ()))
+            if not result.consumed or expected - result.consumed:
+                result.verdict, result.why = INSUFFICIENT, "run lacks signed request receipts"
+            elif result.run["case"] in (8, 10, 21) and result.unclassified_hits:
+                result.verdict, result.why = INSUFFICIENT, "aggregated hits lack counted status"
     return results
 
 
@@ -412,9 +504,9 @@ def export(
     *,
     allow_unverified: bool = False,
 ) -> tuple[Report, list[RunResult], list[Path]]:
-    report = verify_log(log, public_key_hex, anchors)
+    entries = []
+    report = verify_log(log, public_key_hex, anchors, visit=entries.append)
     if not report.ok and not allow_unverified:
         return report, [], []
-    entries = read_entries(log, public_key_hex, report.entries)
     results = evaluate(entries, runs)
     return report, results, write(results, report, out, verified=report.ok)
