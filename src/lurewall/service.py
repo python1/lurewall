@@ -194,6 +194,8 @@ class Service:
                 self._observe_identity(record)
         # Saved only after the records were dealt with: after a crash they are
         # read again, never skipped.
+        if records:
+            self.engine.commit_batch()
         self.reader.commit()
         self.engine.tick()
         self.events.tick()

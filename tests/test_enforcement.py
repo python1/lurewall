@@ -976,3 +976,39 @@ def test_a_canary_that_collides_with_a_real_route_is_disabled_at_startup(lab, mo
     disabled = [e["detail"] for e in seen if e["type"] == "canary_disabled_collision"]
     assert disabled == [{"canary": "footer_comment.quiet"}]
     assert "canary_hit" not in [e["type"] for e in seen]
+
+
+def test_committed_cursor_preserves_natural_receipt_after_abrupt_stop(lab, monkeypatch):
+    paths = lab()
+    clock = FakeClock(T0)
+    natural = canaries.natural_state()
+    canaries.save_state(natural, canaries.natural_state_path(paths.canaries))
+    issued = "/" + natural.placeholder
+    row = json.loads(nginx_emu.line(ts_ms=T0))
+    row.update(
+        forwarded_for="",
+        lw_placement="footer_comment.quiet",
+        lw_path=issued,
+        lw_until=str((T0 + HOUR) // 1000),
+        lw_source=row["ip"],
+    )
+    paths.access_log.write_text(json.dumps(row) + "\n")
+    running = service.Service(paths, clock=clock)
+    commit = running.reader.commit
+
+    def interrupt():
+        commit()
+        raise InterruptedError("stop immediately after cursor commit")
+
+    monkeypatch.setattr(running.reader, "commit", interrupt)
+    with pytest.raises(InterruptedError):
+        running.step()
+    running.reader.close()
+    running.events.close()  # no engine.close() or clean state flush
+    resumed = service.Service(paths, clock=clock)
+    try:
+        assert resumed.step() == 0
+        receipt = resumed.engine._issued_paths.lookup(issued, T0)
+        assert receipt is not None and receipt.page_request_id == row["request_id"]
+    finally:
+        resumed.close()

@@ -352,6 +352,10 @@ class Engine:
         self._pending.discard(source)
         return True
 
+    def commit_batch(self) -> None:
+        """Persist dirty evidence before the reader advances its durable cursor."""
+        self._save(self._clock(), force=True)
+
     def close(self) -> None:
         self._save(self._clock(), force=True)
 
