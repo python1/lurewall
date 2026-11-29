@@ -1012,3 +1012,110 @@ def test_committed_cursor_preserves_natural_receipt_after_abrupt_stop(lab, monke
         assert receipt is not None and receipt.page_request_id == row["request_id"]
     finally:
         resumed.close()
+
+
+def test_disk_floor_withholds_new_restrictions_and_preserves_release(lab):
+    paths = lab(ENFORCING)
+    clock = FakeClock(T0 + 10)
+    fake = FakeNft(clock)
+    paths.access_log.write_bytes(b"".join(attack_lines(lab.canaries, T0, AGENT)))
+    running = service.Service(paths, clock=clock, runner=fake)
+    try:
+        running.step()
+        assert set(fake.elements()) == {AGENT}
+        rows = entries(paths.event_log)
+        intent = next(row for row in rows if row["type"] == "block_intent")
+        outcome = next(row for row in rows if row["type"] == "block")
+        assert intent["seq"] < outcome["seq"]
+        assert intent["source"] == outcome["source"]
+        assert intent["detail"]["expiry_ms"] == outcome["detail"]["expiry_ms"]
+        assert outcome["detail"]["observed"] == "present"
+        running.events._disk_free = lambda _path: 0
+        with paths.access_log.open("ab") as stream:
+            stream.writelines(attack_lines(lab.canaries, T0, OTHER))
+        running.step()
+        assert set(fake.elements()) == {AGENT}
+        assert running.engine.unblock(AGENT)
+        assert not fake.elements()
+    finally:
+        running.close()
+    assert verify_log(paths.event_log, signing.EurekaSigner.load(paths.key).public_key_hex).ok
+
+
+def test_writer_failure_prevents_retry_and_restore_but_allows_expiry(monkeypatch, tmp_path):
+    state = tmp_path / "state"
+    rig = Rig(dry_run=False, state_path=state)
+    rig.fake.fail = True
+    decision = rig.attack()
+    rig.fake.fail = False
+    original = rig.sink.append
+
+    def unavailable(kind, *args, **kwargs):
+        if kind == "block_intent":
+            raise OSError("writer unavailable")
+        return original(kind, *args, **kwargs)
+
+    monkeypatch.setattr(rig.sink, "append", unavailable)
+    rig.engine.tick()
+    assert not rig.live()
+    assert rig.engine.start() is not None and not rig.live()
+    monkeypatch.setattr(rig.sink, "append", original)
+    rig.engine.start()
+    assert rig.live() == {AGENT: decision.expiry_ms}
+    assert rig.sink.of("block_intent")[-1][2] == {
+        "action": "reconcile",
+        "targets": {AGENT: decision.expiry_ms},
+    }
+    monkeypatch.setattr(rig.sink, "append", unavailable)
+    rig.fake.freeze_timeouts = True
+    rig.clock.now = decision.expiry_ms
+    rig.engine.tick()
+    assert not rig.live()
+
+
+def test_outcome_loss_recovers_by_reading_live_state(lab, monkeypatch):
+    paths = lab(ENFORCING)
+    clock = FakeClock(T0 + 10)
+    fake = FakeNft(clock)
+    paths.access_log.write_bytes(b"".join(attack_lines(lab.canaries, T0)))
+    running = service.Service(paths, clock=clock, runner=fake)
+    original = running.events.append
+
+    def lose_outcome(kind, *args, **kwargs):
+        if kind == "block":
+            raise OSError("outcome write unavailable")
+        return original(kind, *args, **kwargs)
+
+    monkeypatch.setattr(running.events, "append", lose_outcome)
+    running.step()
+    running.reader.close()
+    running.events.close()
+    assert set(fake.elements()) == {AGENT}
+    resumed = service.Service(paths, clock=clock, runner=fake)
+    resumed.close()
+    rows = entries(paths.event_log)
+    assert "block" not in types(paths.event_log)
+    (intent,) = (row for row in rows if row["type"] == "block_intent" and row["source"] == AGENT)
+    (checked,) = (row for row in rows if row["type"] == "block_reconciled")
+    assert checked["detail"]["observed"] == "present"
+    assert (intent["source"], intent["detail"]["expiry_ms"]) == (
+        checked["source"],
+        checked["detail"]["expiry_ms"],
+    )
+
+
+def test_reconciliation_cannot_reactivate_a_filter_during_writer_failure(tmp_path, monkeypatch):
+    rig = Rig(dry_run=False, state_path=tmp_path / "state")
+    decision = rig.attack()
+    rig.fake.rules.clear()  # external service removed the filter but retained live elements
+    old = rig.sink.append
+
+    def stopped(kind, *args, **kwargs):
+        return None if kind == "block_intent" else old(kind, *args, **kwargs)
+
+    monkeypatch.setattr(rig.sink, "append", stopped)
+    rig.engine.start()
+    assert not rig.fake.rules
+    assert rig.live() == {AGENT: decision.expiry_ms}
+    assert rig.engine.unblock(AGENT)
+    assert not rig.fake.rules and not rig.live()

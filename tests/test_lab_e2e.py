@@ -136,6 +136,12 @@ def lab(tmp_path_factory):
         )
         adapter = Mock(spec=Adapter)
         adapter.reconcile.return_value = ReconcileReport()
+        live = {}
+        adapter.block.side_effect = live.__setitem__
+        adapter.unblock.side_effect = live.pop
+        adapter.observe.side_effect = lambda source, expiry: (
+            "present" if live.get(source) == expiry else "absent"
+        )
         # The production nftables adapter refuses to block loopback addresses.
         with pytest.MonkeyPatch.context() as monkeypatch:
             monkeypatch.setattr(service, "make_adapter", lambda *_args, **_kwargs: adapter)

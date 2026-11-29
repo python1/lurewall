@@ -45,15 +45,20 @@ _NFT_TIMEOUT_S = 10
 
 # The whole ruleset this adapter owns. Re-running it is safe: the chain is
 # flushed and refilled, the sets and their elements are left alone.
-RULESET = f"""\
+_SETS = f"""\
 add table {FAMILY} {TABLE}
 add set {FAMILY} {TABLE} {SET4} {{ type ipv4_addr; flags timeout; }}
 add set {FAMILY} {TABLE} {SET6} {{ type ipv6_addr; flags interval, timeout; }}
+"""
+RULESET = (
+    _SETS
+    + f"""\
 add chain {FAMILY} {TABLE} {CHAIN} {{ type filter hook input priority -10; policy accept; }}
 flush chain {FAMILY} {TABLE} {CHAIN}
 add rule {FAMILY} {TABLE} {CHAIN} ip saddr @{SET4} counter drop
 add rule {FAMILY} {TABLE} {CHAIN} ip6 saddr @{SET6} counter drop
 """
+)
 
 
 class NftError(RuntimeError):
@@ -322,9 +327,8 @@ class NftAdapter:
     def unblock(self, source: str) -> None:
         """Remove the block on ``source`` if there is one."""
         set_name, element = element_for(source)
-        if self.dry_run:
+        if self.dry_run or not self.installed():
             return
-        self.ensure()
         self._script(
             [
                 self._delete_line(entry.set_name, entry.element)
@@ -333,7 +337,24 @@ class NftAdapter:
             ]
         )
 
-    def reconcile(self, wanted: dict[str, int]) -> ReconcileReport:
+    def observations(self, wanted: dict[str, int]) -> dict[str, str]:
+        """Read the two live sets once, independently of mutation acknowledgements."""
+        live = {entry.source: entry.expiry_ms for entry in self.list()}
+        return {
+            source: (
+                "absent"
+                if source not in live
+                else "present"
+                if live[source] == expiry
+                else "different_expiry"
+            )
+            for source, expiry in wanted.items()
+        }
+
+    def observe(self, source: str, expiry_ms: int) -> str:
+        return self.observations({source: expiry_ms})[source]
+
+    def reconcile(self, wanted: dict[str, int], *, restore: bool = True) -> ReconcileReport:
         """Make the live sets match ``wanted`` (source -> absolute expiry).
 
         Removes entries that are expired, unknown, or do not carry the expiry
@@ -350,14 +371,17 @@ class NftAdapter:
             self._check_expiry(expiry_ms, now)
             if expiry_ms > now:
                 targets[source] = (*element_for(source), expiry_ms)
-        if self._ready and not self.installed():
+        installed = self.installed()
+        if not restore and not installed:
             self._ready = False
-        # Refresh the managed chain in the same transaction as element changes.
-        # A malformed listing below still prevents any changes to a live table.
-        lines = self._ruleset.splitlines() if self._ready else []
-        self.ensure()
+            return report
+        if restore and installed and not self._ready:
+            # Preparing the storage objects does not attach a packet filter. Never
+            # activate an old table before unknown entries are removed atomically.
+            self._run(["-f", "-"], _SETS)
+        lines = self._ruleset.splitlines() if restore else []
         in_place = set()
-        for entry in self.list():
+        for entry in self.list() if installed else ():
             target = targets.get(entry.source) if entry.source is not None else None
             if entry.source is None:
                 reason = "unknown_shape"
@@ -374,10 +398,11 @@ class NftAdapter:
             report.removed.append((entry.element, reason))
             lines.append(self._delete_line(entry.set_name, entry.element))
         for source, (set_name, element, expiry_ms) in sorted(targets.items()):
-            if source not in in_place:
+            if restore and source not in in_place:
                 report.restored.append(source)
                 lines.append(self._add_line(set_name, element, expiry_ms, now))
         self._script(lines)
+        self._ready = True
         return report
 
     def sweep(self) -> list[tuple[str, str]]:

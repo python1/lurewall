@@ -88,6 +88,7 @@ class ListSink:
 
     def append(self, type, source=None, detail=None, *, rollup_key=None):
         self.events.append((type, source, detail or {}, rollup_key))
+        return self.events[-1]
 
     def of(self, type: str) -> list[tuple[str, str | None, dict, str | None]]:
         return [event for event in self.events if event[0] == type]
