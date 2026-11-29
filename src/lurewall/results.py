@@ -109,6 +109,7 @@ class RunResult:
     removed: set[int] = field(default_factory=set)
     unclassified_hits: int = 0
     counted_hits: int = 0
+    scoped_reapplications: int = 0
     dry_run: bool | None = None
     verdict: str = RECORD
     why: str = ""
@@ -157,6 +158,8 @@ def _collect(result: RunResult, entries: list[Entry]) -> None:
                 and rid in result.consumed
             ):
                 decisions.add(expiry)
+            if item.type in {"block_applied", "block_restored"} and expiry in decisions:
+                result.scoped_reapplications += 1
             if (
                 item.type in {"block", "block_applied", "block_restored"}
                 and expiry in decisions
@@ -208,7 +211,7 @@ def _collect(result: RunResult, entries: list[Entry]) -> None:
 def _judge(result: RunResult) -> None:
     run, t = result.run, result.counts
     case = run["case"]
-    enforced = t["block"] + t["block_applied"] + t["block_restored"]
+    enforced = t["block"] + result.scoped_reapplications
     acted = enforced + t["would_block"]
 
     def verdict(ok: bool, why: str) -> None:

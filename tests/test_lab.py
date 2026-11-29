@@ -1062,3 +1062,35 @@ def test_same_source_runs_need_exclusive_evidence(tmp_path, key):
     assert all(r.verdict == results.PASS for r in resolved)
     rows[0]["request_ids"].append("3" * 32)
     assert evaluate(tmp_path / "incomplete", key, events, rows)[0].verdict == results.INSUFFICIENT
+
+
+@pytest.mark.parametrize("case", [1, 3, 21])
+@pytest.mark.parametrize("kind", ["block_applied", "block_restored"])
+def test_negative_runs_count_only_their_own_reapplications(tmp_path, key, case, kind):
+    source, issuer = MACHINE_A, "198.51.100.22"
+    record = run(case, T0, T0 + 100, source=source, expected_issuer=issuer, part="probe")
+    rid = "a" * 32
+    events = [
+        (T0, "behavior_signal", source, {"request_id": rid}),
+        *(
+            (T0 + 1, "attack_signal", source, {"signal": "path:" + path})
+            for path in labcases.SWITCH_PROBES
+        ),
+        (T0 + 2, "canary_relayed", source, {"issued_to": issuer}),
+    ]
+    applied = (
+        T0 + 4,
+        kind,
+        source,
+        {"applied": True, "observed": "present", "expiry_ms": T0 + 500},
+    )
+    unrelated = evaluate(tmp_path, key, [*events, applied], [record])[0]
+    assert unrelated.counts[kind] == 1 and unrelated.verdict == results.PASS
+    intent = (
+        T0 + 3,
+        "block_intent",
+        source,
+        {"request_id": rid, "action": "block", "expiry_ms": T0 + 500},
+    )
+    linked = evaluate(tmp_path / "linked", key, [*events, intent, applied], [record])[0]
+    assert linked.verdict == results.FAIL

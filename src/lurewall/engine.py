@@ -181,6 +181,7 @@ class Engine:
         self._history: OrderedDict[str, tuple[int, int]] = OrderedDict()
         self._alert_raised: int | None = None
         self._dirty = False
+        self._unblock_save_warning: str | None = None
         self._last_save = 0
         # Blocks decided but not yet in place because the adapter failed.
         self._pending: set[str] = set()
@@ -294,18 +295,9 @@ class Engine:
             if block.enforced and source not in protected
         }
         try:
-            # Rebuilding the chain can also re-enable a retained set entry.
-            # A single intent can authorize a bounded batch of exact restrictions.
-            targets = sorted(wanted.items())
-            authorized = all(
-                self._write_intent(
-                    None, {"action": "reconcile", "targets": dict(targets[i : i + 64])}
-                )
-                for i in range(0, len(targets), 64)
-            )
             if isinstance(self._adapter, NftAdapter):
-                report = self._adapter.reconcile(wanted, restore=authorized)
-            elif authorized:
+                report = self._adapter.reconcile(wanted, authorize=self._authorize_reconcile)
+            elif not wanted or self._authorize_reconcile(wanted):
                 report = self._adapter.reconcile(wanted)
             else:
                 # Older adapters cannot promise a removal-only reconciliation.
@@ -349,6 +341,14 @@ class Engine:
                 },
             )
         return report
+
+    def _authorize_reconcile(self, planned: dict[str, int]) -> bool:
+        targets = sorted(planned.items())
+        # An empty batch authorizes attaching an empty chain at startup.
+        return all(
+            self._write_intent(None, {"action": "reconcile", "targets": dict(targets[i : i + 64])})
+            for i in range(0, max(1, len(targets)), 64)
+        )
 
     def _record_reconciliation(
         self, wanted: dict[str, int], restored: list[str], first: bool
@@ -427,9 +427,12 @@ class Engine:
         self._pending.discard(source)
         return True
 
-    def commit_batch(self) -> None:
+    def commit_batch(self) -> bool:
         """Persist dirty evidence before the reader advances its durable cursor."""
-        self._save(self._clock(), force=True)
+        self._save(self._clock())
+        return self._state_path is None or not (
+            self._dirty or (self._issued_paths is not None and self._issued_paths.dirty)
+        )
 
     def close(self) -> None:
         self._save(self._clock(), force=True)
@@ -444,11 +447,22 @@ class Engine:
     def unblock(self, source: str) -> bool:
         """Forget a block and retry if the backend could not remove its live entry."""
         source = _checked_source(source)
-        now = self._clock()
-        block = self._blocks.pop(source, None)
+        if self._state_path is not None and (
+            source in self._blocks or source in self._hits or self._dirty
+        ):
+            snapshot = self._snapshot()
+            snapshot["blocks"].pop(source, None)
+            snapshot["hits"].pop(source, None)
+            try:
+                write_private(self._state_path, json.dumps(snapshot, sort_keys=True).encode())
+            except OSError:
+                self._warn_unblock_save(source)
+                return False
+            self._dirty = False
+        self._blocks.pop(source, None)
         self._pending.discard(source)
         self._unrecorded.discard(source)
-        had_hit = self._hits.pop(source, None) is not None
+        self._hits.pop(source, None)
         self._tracker.forget_attack(source)
         for request_id in self._issued_by.pop(source, ()):
             self._issued.pop(request_id, None)
@@ -456,15 +470,14 @@ class Engine:
             self._served.pop(key)
         if self._issued_paths is not None:
             self._issued_paths.forget(source)
-        state_saved = True
-        if block is not None or had_hit or self._dirty:
-            # A restart must not restore the released block even if nft is unavailable.
-            self._dirty = True
-            try:
-                self._save(now, force=True)
-            except OSError:
-                state_saved = False  # leave the operator request pending for retry
-                self._alert_out("Manual release state could not be saved")
+            # A cleared issuance must also stay cleared after a successful release.
+            if self._state_path is not None and self._issued_paths.dirty:
+                try:
+                    self._save(self._clock(), force=True)
+                except OSError:
+                    self._warn_unblock_save(source)
+                    return False
+        self._unblock_save_warning = None
         if self._enforcing:
             try:
                 self._adapter.unblock(source)
@@ -479,7 +492,12 @@ class Engine:
             )
         except OSError:
             self._alert_out("Manual release outcome could not be recorded")
-        return state_saved
+        return True
+
+    def _warn_unblock_save(self, source: str) -> None:
+        if self._unblock_save_warning != source:
+            self._alert_out("Manual release state could not be saved")
+            self._unblock_save_warning = source
 
     def has_counted_hit(self, source: str, now_ms: int | None = None) -> bool:
         now = self._clock() if now_ms is None else now_ms
@@ -935,6 +953,11 @@ def write_private(path: Path, data: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_name, path)
+        parent_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
     except BaseException:
         if os.path.exists(temp_name):
             os.unlink(temp_name)

@@ -26,6 +26,7 @@ class FakeNft:
         self.clock = clock
         self.installed = False
         self.sets: dict[str, dict[str, dict]] = {}
+        self.hook = "input"
         self.rules: list[str] = []
         self.calls: list[tuple[list[str], str | None]] = []
         self.fail = False
@@ -69,6 +70,48 @@ class FakeNft:
         if args == ["-j", "list", "tables"]:
             tables = [{"table": {"family": FAMILY, "name": TABLE, "handle": 1}}]
             return json.dumps({"nftables": [{"metainfo": {}}, *(tables if self.installed else [])]})
+        if args == ["-j", "-n", "list", "table", FAMILY, TABLE] and self.installed:
+            base = {"family": FAMILY, "table": TABLE}
+            items = [{"table": {"family": FAMILY, "name": TABLE}}]
+            for name in self.sets:
+                items.extend(json.loads(self._list(name))["nftables"][1:])
+            items.append(
+                {
+                    "chain": {
+                        **base,
+                        "name": CHAIN,
+                        "type": "filter",
+                        "hook": self.hook,
+                        "prio": -10,
+                        "policy": "accept",
+                    }
+                }
+            )
+            for rule in self.rules:
+                words = rule.split()
+                expr = [
+                    {
+                        "match": {
+                            "op": "==",
+                            "left": {"payload": {"protocol": words[0], "field": words[1]}},
+                            "right": words[2],
+                        }
+                    }
+                ]
+                if "dport" in words:
+                    ports = [int(port) for port in rule.split("{")[1].split("}")[0].split(",")]
+                    expr.append(
+                        {
+                            "match": {
+                                "op": "==",
+                                "left": {"payload": {"protocol": "tcp", "field": "dport"}},
+                                "right": {"set": ports},
+                            }
+                        }
+                    )
+                expr.extend([{"counter": {}}, {words[-1]: None}])
+                items.append({"rule": {**base, "chain": CHAIN, "expr": expr}})
+            return json.dumps({"nftables": items})
         if args[:3] == ["-j", "list", "set"] and args[3:5] == [FAMILY, TABLE] and len(args) == 6:
             if not self.installed or args[5] not in self.sets:
                 raise NftError("nft exited with status 1")
@@ -114,6 +157,8 @@ class FakeNft:
                 installed = True
             elif line.startswith(f"add set {_PREFIX} "):
                 sets.setdefault(line.split()[4], {})
+            elif line.startswith(f"flush set {_PREFIX} "):
+                sets[line.split()[4]].clear()
             elif line.startswith(f"add chain {_PREFIX} {CHAIN} "):
                 pass
             elif line == f"flush chain {_PREFIX} {CHAIN}":

@@ -252,6 +252,8 @@ class LogReader:
         )
 
     def _write_state(self, saved: _Saved) -> None:
+        if saved == self._committed:
+            return
         data = (json.dumps({"v": _STATE_VERSION, **asdict(saved)}, sort_keys=True) + "\n").encode(
             "ascii"
         )
