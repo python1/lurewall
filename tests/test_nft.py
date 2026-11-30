@@ -142,6 +142,7 @@ def test_operator_rules_keep_port_scope_after_reconciliation(env):
 
 def test_a_block_is_stored_with_its_expiry_twice(env):
     adapter = env.adapter()
+    adapter.ensure()
     expiry4, expiry6 = env.now() + HOUR, env.now() + 2 * HOUR
     adapter.block(V4, expiry4)
     adapter.block(V6, expiry6)
@@ -157,6 +158,7 @@ def test_a_block_is_stored_with_its_expiry_twice(env):
 
 def test_blocking_again_replaces_the_entry_and_its_expiry(env):
     adapter = env.adapter()
+    adapter.ensure()
     adapter.block(V4, env.now() + HOUR)
     later = env.now() + 3 * HOUR
     adapter.block(V4, later)
@@ -168,6 +170,7 @@ def test_blocking_again_replaces_the_entry_and_its_expiry(env):
 def test_unblock_removes_the_entry_and_is_safe_when_there_is_none(env):
     adapter = env.adapter()
     adapter.unblock(V4)  # nothing there, and no table yet
+    adapter.ensure()
     adapter.block(V4, env.now() + HOUR)
     adapter.block(V6, env.now() + HOUR)
     adapter.unblock(V4)
@@ -179,6 +182,7 @@ def test_unblock_removes_the_entry_and_is_safe_when_there_is_none(env):
 
 def test_the_kernel_expires_an_entry_with_nothing_running(env):
     adapter = env.adapter()
+    adapter.ensure()
     adapter.block(V4, env.now() + 1200)
     adapter.block(V6, env.now() + HOUR)
     assert set(env.live(adapter)) == {V4, V6}
@@ -196,6 +200,7 @@ def test_a_block_already_past_due_is_not_added(env):
 
 def test_many_blocks_of_both_families(env):
     adapter = env.adapter()
+    adapter.ensure()
     wanted = {f"198.51.100.{n}": env.now() + HOUR + n for n in range(1, 41)}
     wanted |= {f"2001:db8:0:{n:x}::/64": env.now() + HOUR + n for n in range(1, 41)}
     for source, expiry in wanted.items():
@@ -208,6 +213,7 @@ def test_many_blocks_of_both_families(env):
 
 def test_reconcile_removes_what_is_expired_or_unknown_and_keeps_the_rest(env):
     adapter = env.adapter()
+    adapter.ensure()
     now = env.now()
     keep, mismatch, gone = now + HOUR, now + 2 * HOUR, now - 5 * SECOND
     adapter.block(V4, keep)
@@ -241,6 +247,7 @@ def test_reconcile_removes_what_is_expired_or_unknown_and_keeps_the_rest(env):
 
 def test_reconcile_restores_blocks_after_a_reboot_with_the_time_they_have_left(env):
     adapter = env.adapter()
+    adapter.ensure()
     wanted = {V4: env.now() + HOUR, V6: env.now() + 2 * HOUR, "192.0.2.99": env.now() - 1}
     adapter.block(V4, wanted[V4])
     adapter.block(V6, wanted[V6])
@@ -263,6 +270,7 @@ def test_reconcile_restores_blocks_after_a_reboot_with_the_time_they_have_left(e
 
 def test_reconcile_with_nothing_wanted_empties_the_sets(env):
     adapter = env.adapter()
+    adapter.ensure()
     adapter.block(V4, env.now() + HOUR)
     adapter.block(V6, env.now() + HOUR)
     report = adapter.reconcile({})
@@ -275,6 +283,7 @@ def test_reconcile_with_nothing_wanted_empties_the_sets(env):
 
 def test_sweep_removes_what_is_past_due_or_cannot_show_when_it_is_due(env):
     adapter = env.adapter()
+    adapter.ensure()
     now = env.now()
     adapter.block(V4, now + HOUR)
     adapter.block(V6, now + HOUR)
@@ -393,11 +402,15 @@ def test_every_script_line_is_built_from_fixed_words_and_addresses():
     clock = FakeClock(T0)
     fake = FakeNft(clock)
     adapter = NftAdapter(fake, clock=clock, dry_run=False)
+    adapter.ensure()
     adapter.block(V4, T0 + HOUR)
     adapter.block(V6, T0 + 1)
     adapter.unblock(V4)
     scripts = fake.changes()
-    assert scripts[0] == nft.RULESET
+    assert (
+        scripts[0]
+        == nft.RULESET + "flush set inet lurewall blocked4\nflush set inet lurewall blocked6\n"
+    )
     add = "add element inet lurewall"
     assert scripts[1:] == [
         f'{add} blocked4 {{ {V4} timeout 3600s comment "lurewall:exp={T0 + HOUR}" }}\n',
@@ -556,6 +569,7 @@ def test_an_unexpected_listing_stops_reconcile_and_sweep_before_any_change():
     clock = FakeClock(T0)
     fake = FakeNft(clock)
     adapter = NftAdapter(fake, clock=clock, dry_run=False)
+    adapter.ensure()
     adapter.block(V4, T0 + HOUR)
     fake.sets[SET4]["bogus element"] = {"timeout": None, "comment": None, "added": T0}
     before = len(fake.changes())
@@ -569,6 +583,7 @@ def test_a_failing_nft_raises_and_changes_nothing():
     clock = FakeClock(T0)
     fake = FakeNft(clock)
     adapter = NftAdapter(fake, clock=clock, dry_run=False)
+    adapter.ensure()
     adapter.block(V4, T0 + HOUR)
     fake.fail = True
     for call in (
@@ -624,3 +639,48 @@ def test_the_system_runner_passes_arguments_and_stdin_and_a_clean_environment(
 def test_a_missing_nft_binary_is_an_nft_error(tmp_path):
     with pytest.raises(NftError, match="could not be run"):
         nft.system_runner(str(tmp_path / "no-such-nft"))(["-j", "list", "tables"], None)
+
+
+@pytest.mark.parametrize("ports", [(), (443,), (80, 443)])
+def test_observation_requires_both_drop_rules_and_removal_only_cannot_attach(env, ports):
+    adapter = env.adapter(tcp_ports=ports)
+    adapter.reconcile({})
+    expiry = env.now() + HOUR
+    adapter.block(V4, expiry)
+    assert adapter.observe(V4, expiry) == "present"
+    env.raw("flush chain inet lurewall input")
+    env.raw("add rule inet lurewall input ip saddr @blocked4 counter drop")
+    assert adapter.observe(V4, expiry) == "detached"
+    adapter.reconcile({V4: expiry}, restore=False)
+    with pytest.raises(NftError):
+        adapter.block(V6, expiry)
+    assert env.live(adapter) == {V4: expiry}
+    assert len(env.drop_rules()) == 1
+
+
+def test_wrong_hook_or_port_scope_cannot_confirm_enforcement():
+    clock = FakeClock(T0)
+    fake = FakeNft(clock)
+    adapter = NftAdapter(fake, clock=clock, dry_run=False, tcp_ports=(443,))
+    adapter.reconcile({V4: T0 + HOUR})
+    assert adapter.observe(V4, T0 + HOUR) == "present"
+    fake.hook = "output"
+    assert adapter.observe(V4, T0 + HOUR) == "detached"
+    fake.hook = "input"
+    fake.rules[1] = fake.rules[1].replace("443", "80")
+    assert adapter.observe(V4, T0 + HOUR) == "detached"
+
+
+def test_rebuild_clears_entries_arriving_after_inspection_in_same_transaction(env):
+    adapter = env.adapter()
+    expiry = env.now() + HOUR
+    adapter.reconcile({V4: expiry})
+    env.raw("flush chain inet lurewall input")
+
+    def authorize(plan):
+        assert plan == {V4: expiry}
+        env.add(SET6, V6, timeout_s=3600, comment=f"lurewall:exp={expiry}")
+        return True
+
+    adapter.reconcile({V4: expiry}, authorize=authorize)
+    assert adapter.observations({V4: expiry, V6: expiry}) == {V4: "present", V6: "absent"}

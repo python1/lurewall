@@ -45,15 +45,20 @@ _NFT_TIMEOUT_S = 10
 
 # The whole ruleset this adapter owns. Re-running it is safe: the chain is
 # flushed and refilled, the sets and their elements are left alone.
-RULESET = f"""\
+_SETS = f"""\
 add table {FAMILY} {TABLE}
 add set {FAMILY} {TABLE} {SET4} {{ type ipv4_addr; flags timeout; }}
 add set {FAMILY} {TABLE} {SET6} {{ type ipv6_addr; flags interval, timeout; }}
+"""
+RULESET = (
+    _SETS
+    + f"""\
 add chain {FAMILY} {TABLE} {CHAIN} {{ type filter hook input priority -10; policy accept; }}
 flush chain {FAMILY} {TABLE} {CHAIN}
 add rule {FAMILY} {TABLE} {CHAIN} ip saddr @{SET4} counter drop
 add rule {FAMILY} {TABLE} {CHAIN} ip6 saddr @{SET6} counter drop
 """
+)
 
 
 class NftError(RuntimeError):
@@ -168,7 +173,7 @@ def _parse_value(value: object, version: int) -> tuple[str, str | None]:
     raise NftError("nft listed an element in an unexpected form")
 
 
-def _listing_items(output: str, kind: str) -> list[dict]:
+def _listing_items(output: str, *kinds: str) -> list[dict]:
     try:
         doc = json.loads(output)
         items = doc["nftables"]
@@ -178,7 +183,7 @@ def _listing_items(output: str, kind: str) -> list[dict]:
             if type(item) is not dict or len(item) != 1:
                 raise ValueError("listing entry")
             ((name, body),) = item.items()
-            if name not in ("metainfo", kind) or type(body) is not dict:
+            if name not in ("metainfo", *kinds) or type(body) is not dict:
                 raise ValueError("listing entry")
         return items
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
@@ -193,18 +198,20 @@ def parse_set(output: str, set_name: str) -> list[LiveEntry]:
     try:
         sets = [item["set"] for item in _listing_items(output, "set") if "set" in item]
         (found,) = sets
-        if (
-            found.get("name") != set_name
-            or found.get("table") != TABLE
-            or found.get("family") != FAMILY
-        ):
-            raise ValueError("wrong set")
-        elements = found.get("elem", [])
-        if type(elements) is not list:
-            raise ValueError("elem")
     except ValueError as exc:
         raise NftError("nft printed a set listing in an unexpected form") from exc
+    return _set_entries(found, set_name, version)
 
+
+def _set_entries(found: dict, set_name: str, version: int) -> list[LiveEntry]:
+    elements = found.get("elem", [])
+    if (
+        found.get("name") != set_name
+        or found.get("table") != TABLE
+        or found.get("family") != FAMILY
+        or type(elements) is not list
+    ):
+        raise NftError("nft printed a set listing in an unexpected form")
     entries = []
     for item in elements:
         meta: dict = {}
@@ -246,6 +253,7 @@ class NftAdapter:
         self.dry_run = dry_run
         self._ready = False
         self._ruleset = RULESET
+        self._ports = sorted(set(tcp_ports))
         if tcp_ports:
             ports = ", ".join(str(port) for port in sorted(set(tcp_ports)))
             scope = f" tcp dport {{ {ports} }} counter drop"
@@ -259,10 +267,78 @@ class NftAdapter:
 
     def ensure(self) -> None:
         """Create the table, sets, chain and drop rules if they are missing."""
-        if self.dry_run or self._ready:
+        if self.dry_run:
             return
-        self._run(["-f", "-"], self._ruleset)
-        self._ready = True
+        if self.installed():
+            self._ready, _ = self._inspect()
+            if not self._ready:
+                raise NftError("existing table requires reconciliation")
+        else:
+            self.reconcile({})
+
+    def _matches_rule(self, expr: list, protocol: str, set_name: str) -> bool:
+        def matches(statement, proto, field, right):
+            match = statement.get("match", {})
+            return (
+                match.get("op") in ("==", "in")
+                and match.get("left") == {"payload": {"protocol": proto, "field": field}}
+                and match.get("right") == right
+            )
+
+        if not isinstance(expr, list) or not all(isinstance(stmt, dict) for stmt in expr):
+            return False
+        if len(expr) != (4 if self._ports else 3):
+            return False
+        if not matches(expr[0], protocol, "saddr", "@" + set_name):
+            return False
+        if self._ports:
+            scope = {"set": self._ports}
+            if not matches(expr[1], "tcp", "dport", scope) and not (
+                len(self._ports) == 1 and matches(expr[1], "tcp", "dport", self._ports[0])
+            ):
+                return False
+        return set(expr[-2]) == {"counter"} and expr[-1] == {"drop": None}
+
+    def _inspect(self) -> tuple[bool, list[LiveEntry]]:
+        """Read the hook, both effective rules and their elements in one kernel listing."""
+        output = self._run(["-j", "-n", "list", "table", FAMILY, TABLE], None)
+        items = _listing_items(output, "table", "set", "chain", "rule")
+        active = hooked = False
+        rules = []
+        sets = set()
+        entries = []
+        for item in items:
+            kind, body = next(iter(item.items()))
+            if kind == "table":
+                active = (
+                    body.get("family") == FAMILY
+                    and body.get("name") == TABLE
+                    and "dormant" not in body.get("flags", [])
+                )
+            if body.get("family") != FAMILY or body.get("table") != TABLE:
+                continue
+            if kind == "chain" and body.get("name") == CHAIN:
+                hooked = (
+                    body.get("type") == "filter"
+                    and body.get("hook") == "input"
+                    and body.get("prio") == -10
+                    and body.get("policy") == "accept"
+                )
+            elif kind == "rule" and body.get("chain") == CHAIN:
+                rules.append(body["expr"])
+            elif kind == "set" and body.get("name") in (SET4, SET6):
+                name = body["name"]
+                sets.add(name)
+                entries.extend(_set_entries(body, name, 4 if name == SET4 else 6))
+        attached = (
+            active
+            and hooked
+            and {SET4, SET6} <= sets
+            and len(rules) == 2
+            and self._matches_rule(rules[0], "ip", SET4)
+            and self._matches_rule(rules[1], "ip6", SET6)
+        )
+        return attached, entries
 
     def installed(self) -> bool:
         """Whether the Lurewall table exists at all."""
@@ -310,10 +386,15 @@ class NftAdapter:
         self._check_expiry(expiry_ms, now)
         if self.dry_run or expiry_ms <= now:
             return
-        self.ensure()
+        if not self._ready:
+            raise NftError("block requires prior reconciliation")
+        attached, entries = self._inspect()
+        if not attached:
+            self._ready = False
+            raise NftError("block requires an attached filter")
         lines = [
             self._delete_line(entry.set_name, entry.element)
-            for entry in self.list()
+            for entry in entries
             if entry.set_name == set_name and entry.element == element
         ]
         lines.append(self._add_line(set_name, element, expiry_ms, now))
@@ -322,9 +403,8 @@ class NftAdapter:
     def unblock(self, source: str) -> None:
         """Remove the block on ``source`` if there is one."""
         set_name, element = element_for(source)
-        if self.dry_run:
+        if self.dry_run or not self.installed():
             return
-        self.ensure()
         self._script(
             [
                 self._delete_line(entry.set_name, entry.element)
@@ -333,7 +413,35 @@ class NftAdapter:
             ]
         )
 
-    def reconcile(self, wanted: dict[str, int]) -> ReconcileReport:
+    def observations(self, wanted: dict[str, int]) -> dict[str, str]:
+        """Read the two live sets once, independently of mutation acknowledgements."""
+        if self.dry_run or not self.installed():
+            return dict.fromkeys(wanted, "absent")
+        attached, entries = self._inspect()
+        live = {entry.source: entry.expiry_ms for entry in entries}
+        return {
+            source: (
+                "absent"
+                if source not in live
+                else "detached"
+                if not attached
+                else "present"
+                if live[source] == expiry
+                else "different_expiry"
+            )
+            for source, expiry in wanted.items()
+        }
+
+    def observe(self, source: str, expiry_ms: int) -> str:
+        return self.observations({source: expiry_ms})[source]
+
+    def reconcile(
+        self,
+        wanted: dict[str, int],
+        *,
+        restore: bool = True,
+        authorize: Callable[[dict[str, int]], bool] | None = None,
+    ) -> ReconcileReport:
         """Make the live sets match ``wanted`` (source -> absolute expiry).
 
         Removes entries that are expired, unknown, or do not carry the expiry
@@ -344,20 +452,17 @@ class NftAdapter:
         report = ReconcileReport()
         if self.dry_run:
             return report
+        self._ready = False
         now = self._clock()
         targets = {}
         for source, expiry_ms in wanted.items():
             self._check_expiry(expiry_ms, now)
             if expiry_ms > now:
                 targets[source] = (*element_for(source), expiry_ms)
-        if self._ready and not self.installed():
-            self._ready = False
-        # Refresh the managed chain in the same transaction as element changes.
-        # A malformed listing below still prevents any changes to a live table.
-        lines = self._ruleset.splitlines() if self._ready else []
-        self.ensure()
+        attached, entries = self._inspect() if self.installed() else (False, [])
+        lines = []
         in_place = set()
-        for entry in self.list():
+        for entry in entries:
             target = targets.get(entry.source) if entry.source is not None else None
             if entry.source is None:
                 reason = "unknown_shape"
@@ -373,11 +478,26 @@ class NftAdapter:
                 continue
             report.removed.append((entry.element, reason))
             lines.append(self._delete_line(entry.set_name, entry.element))
-        for source, (set_name, element, expiry_ms) in sorted(targets.items()):
-            if source not in in_place:
+        additions = targets.keys() - in_place if attached else targets.keys()
+        if restore and authorize is not None and (additions or not attached):
+            restore = authorize({source: targets[source][2] for source in sorted(additions)})
+        if restore:
+            now = self._clock()  # time spent listing and signing consumes the remaining TTL
+            if not attached:
+                # Rebuild both sets from the signed plan in the same transaction as
+                # the hook. Even an element added after inspection cannot be activated.
+                lines = self._ruleset.splitlines()
+                lines.extend(f"flush set {FAMILY} {TABLE} {name}" for name in (SET4, SET6))
+            for source in sorted(additions):
+                set_name, element, expiry_ms = targets[source]
+                if expiry_ms <= now:
+                    continue
                 report.restored.append(source)
                 lines.append(self._add_line(set_name, element, expiry_ms, now))
+            if not attached:
+                report.kept = 0
         self._script(lines)
+        self._ready = restore
         return report
 
     def sweep(self) -> list[tuple[str, str]]:

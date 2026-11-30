@@ -99,6 +99,7 @@ class Service:
         self._operator_dir = paths.operator_dir
         self._clock = clock
         self._next_unblock_ms = 0
+        self._batch_handled = False
         if self._operator_dir is not None:
             validate_control_dir(self._operator_dir)
         if paths.require_peer_log and config.enforcing and not config.tcp_ports:
@@ -187,6 +188,7 @@ class Service:
     def step(self) -> int:
         """Read what is new in the access log and act on it. Returns the record count."""
         self._process_control()
+        self._batch_handled = False
         records = self.reader.poll()
         for record in records:
             self.engine.handle(self.collector.handle(record))
@@ -194,7 +196,9 @@ class Service:
                 self._observe_identity(record)
         # Saved only after the records were dealt with: after a crash they are
         # read again, never skipped.
-        self.reader.commit()
+        self._batch_handled = True
+        if self.engine.commit_batch():
+            self.reader.commit()
         self.engine.tick()
         self.events.tick()
         if self.telemetry is not None:
@@ -263,6 +267,8 @@ class Service:
             self.identity.close()
         try:
             self.engine.close()
+            if self._batch_handled:
+                self.reader.commit()
             self.reader.close()
             self.events.append("service_stopped", None, {})
             # A clean stop leaves a checkpoint over everything written so far.

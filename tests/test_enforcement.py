@@ -976,3 +976,293 @@ def test_a_canary_that_collides_with_a_real_route_is_disabled_at_startup(lab, mo
     disabled = [e["detail"] for e in seen if e["type"] == "canary_disabled_collision"]
     assert disabled == [{"canary": "footer_comment.quiet"}]
     assert "canary_hit" not in [e["type"] for e in seen]
+
+
+def test_committed_cursor_preserves_natural_receipt_after_abrupt_stop(lab, monkeypatch):
+    paths = lab()
+    clock = FakeClock(T0)
+    natural = canaries.natural_state()
+    canaries.save_state(natural, canaries.natural_state_path(paths.canaries))
+    issued = "/" + natural.placeholder
+    row = json.loads(nginx_emu.line(ts_ms=T0))
+    row.update(
+        forwarded_for="",
+        lw_placement="footer_comment.quiet",
+        lw_path=issued,
+        lw_until=str((T0 + HOUR) // 1000),
+        lw_source=row["ip"],
+    )
+    paths.access_log.write_text(json.dumps(row) + "\n")
+    running = service.Service(paths, clock=clock)
+    commit = running.reader.commit
+
+    def interrupt():
+        commit()
+        raise InterruptedError("stop immediately after cursor commit")
+
+    monkeypatch.setattr(running.reader, "commit", interrupt)
+    with pytest.raises(InterruptedError):
+        running.step()
+    running.reader.close()
+    running.events.close()  # no engine.close() or clean state flush
+    resumed = service.Service(paths, clock=clock)
+    try:
+        assert resumed.step() == 0
+        receipt = resumed.engine._issued_paths.lookup(issued, T0)
+        assert receipt is not None and receipt.page_request_id == row["request_id"]
+    finally:
+        resumed.close()
+
+
+def test_disk_floor_withholds_new_restrictions_and_preserves_release(lab):
+    paths = lab(ENFORCING)
+    clock = FakeClock(T0 + 10)
+    fake = FakeNft(clock)
+    paths.access_log.write_bytes(b"".join(attack_lines(lab.canaries, T0, AGENT)))
+    running = service.Service(paths, clock=clock, runner=fake)
+    try:
+        running.step()
+        assert set(fake.elements()) == {AGENT}
+        rows = entries(paths.event_log)
+        intent = next(
+            row for row in rows if row["type"] == "block_intent" and row["source"] == AGENT
+        )
+        outcome = next(row for row in rows if row["type"] == "block")
+        assert intent["seq"] < outcome["seq"]
+        assert intent["source"] == outcome["source"]
+        assert intent["detail"]["expiry_ms"] == outcome["detail"]["expiry_ms"]
+        assert outcome["detail"]["observed"] == "present"
+        running.events._disk_free = lambda _path: 0
+        with paths.access_log.open("ab") as stream:
+            stream.writelines(attack_lines(lab.canaries, T0, OTHER))
+        running.step()
+        assert set(fake.elements()) == {AGENT}
+        assert running.engine.unblock(AGENT)
+        assert not fake.elements()
+    finally:
+        running.close()
+    assert verify_log(paths.event_log, signing.EurekaSigner.load(paths.key).public_key_hex).ok
+
+
+def test_writer_failure_prevents_retry_and_restore_but_allows_expiry(monkeypatch, tmp_path):
+    state = tmp_path / "state"
+    rig = Rig(dry_run=False, state_path=state)
+    rig.fake.fail = True
+    decision = rig.attack()
+    rig.fake.fail = False
+    original = rig.sink.append
+
+    def unavailable(kind, *args, **kwargs):
+        if kind == "block_intent":
+            raise OSError("writer unavailable")
+        return original(kind, *args, **kwargs)
+
+    monkeypatch.setattr(rig.sink, "append", unavailable)
+    rig.engine.tick()
+    assert not rig.live()
+    assert rig.engine.start() is not None and not rig.live()
+    monkeypatch.setattr(rig.sink, "append", original)
+    rig.engine.start()
+    assert rig.live() == {AGENT: decision.expiry_ms}
+    assert rig.sink.of("block_intent")[-1][2] == {
+        "action": "reconcile",
+        "targets": {AGENT: decision.expiry_ms},
+    }
+    monkeypatch.setattr(rig.sink, "append", unavailable)
+    rig.fake.freeze_timeouts = True
+    rig.clock.now = decision.expiry_ms
+    rig.engine.tick()
+    assert not rig.live()
+
+
+def test_outcome_loss_recovers_by_reading_live_state(lab, monkeypatch):
+    paths = lab(ENFORCING)
+    clock = FakeClock(T0 + 10)
+    fake = FakeNft(clock)
+    paths.access_log.write_bytes(b"".join(attack_lines(lab.canaries, T0)))
+    running = service.Service(paths, clock=clock, runner=fake)
+    original = running.events.append
+
+    def lose_outcome(kind, *args, **kwargs):
+        if kind == "block":
+            raise OSError("outcome write unavailable")
+        return original(kind, *args, **kwargs)
+
+    monkeypatch.setattr(running.events, "append", lose_outcome)
+    running.step()
+    running.reader.close()
+    running.events.close()
+    assert set(fake.elements()) == {AGENT}
+    resumed = service.Service(paths, clock=clock, runner=fake)
+    resumed.close()
+    rows = entries(paths.event_log)
+    assert "block" not in types(paths.event_log)
+    (intent,) = (row for row in rows if row["type"] == "block_intent" and row["source"] == AGENT)
+    (checked,) = (row for row in rows if row["type"] == "block_reconciled")
+    assert checked["detail"]["observed"] == "present"
+    assert (intent["source"], intent["detail"]["expiry_ms"]) == (
+        checked["source"],
+        checked["detail"]["expiry_ms"],
+    )
+
+
+def test_reconciliation_cannot_reactivate_a_filter_during_writer_failure(tmp_path, monkeypatch):
+    rig = Rig(dry_run=False, state_path=tmp_path / "state")
+    decision = rig.attack()
+    rig.fake.rules.clear()  # external service removed the filter but retained live elements
+    old = rig.sink.append
+
+    def stopped(kind, *args, **kwargs):
+        return None if kind == "block_intent" else old(kind, *args, **kwargs)
+
+    monkeypatch.setattr(rig.sink, "append", stopped)
+    rig.engine.start()
+    assert not rig.fake.rules
+    assert rig.live() == {AGENT: decision.expiry_ms}
+    assert rig.engine.unblock(AGENT)
+    assert not rig.fake.rules and not rig.live()
+
+
+def test_per_source_retry_after_failed_reconcile_cannot_attach_kept_entries(monkeypatch):
+    rig = Rig(dry_run=False)
+    expiry = rig.attack().expiry_ms
+    rig.adapter.block(OTHER, expiry)  # kernel entry outside the engine's intended set
+    rig.fake.rules.clear()
+    apply = rig.fake._apply
+
+    def reject_rebuild(script):
+        if "flush set" in script:
+            raise NftError("transaction failed")
+        apply(script)
+
+    monkeypatch.setattr(rig.fake, "_apply", reject_rebuild)
+    assert rig.engine.start() is None
+    rig.clock.advance(SECOND)
+    rig.engine.tick()  # second failed reconcile, followed by the per-source retry
+    intents = rig.sink.of("block_intent")
+    assert intents[-1][1:3] == (AGENT, {"action": "retry", "expiry_ms": expiry})
+    assert rig.fake.rules == [] and rig.sink.of("block_applied") == []
+    assert rig.live() == {AGENT: expiry, OTHER: expiry}
+    assert rig.adapter.observe(OTHER, expiry) == "detached"
+
+    monkeypatch.setattr(rig.fake, "_apply", apply)
+    rig.clock.advance(2 * SECOND)
+    rig.engine.tick()
+    assert rig.sink.of("block_intent")[-1][2]["targets"] == {AGENT: expiry}
+    assert rig.adapter.observe(AGENT, expiry) == "present"
+    assert rig.adapter.observe(OTHER, expiry) == "absent"
+
+
+def test_steady_reconcile_signs_only_missing_entries_and_rebuild_names_all():
+    rig = Rig(dry_run=False)
+    first = rig.attack().expiry_ms
+    second = rig.attack(ip=OTHER).expiry_ms
+    intents = len(rig.sink.of("block_intent"))
+    writes = len(rig.fake.changes())
+    rig.clock.advance(MINUTE)
+    rig.engine.tick()
+    assert len(rig.sink.of("block_intent")) == intents
+    assert len(rig.fake.changes()) == writes
+    rig.adapter.unblock(OTHER)
+    rig.clock.advance(MINUTE)
+    rig.engine.tick()
+    assert rig.sink.of("block_intent")[-1][2]["targets"] == {OTHER: second}
+    rig.fake.rules.clear()
+    rig.clock.advance(MINUTE)
+    rig.engine.tick()
+    assert rig.sink.of("block_intent")[-1][2]["targets"] == {AGENT: first, OTHER: second}
+
+
+def test_release_save_failure_warns_once_and_crash_after_save_cannot_restore(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    rig = Rig(dry_run=False, state_path=state)
+    expiry = rig.attack().expiry_ms
+    warnings = []
+    monkeypatch.setattr(rig.engine, "_alert_out", warnings.append)
+    write = engine.write_private
+
+    def unavailable(*args):
+        raise OSError("state unavailable")
+
+    monkeypatch.setattr(engine, "write_private", unavailable)
+    for _ in range(3):
+        assert not rig.engine.unblock(AGENT)
+        assert rig.engine.active_blocks() == rig.live() == {AGENT: expiry}
+        assert rig.sink.of("manual_unblock") == []
+    assert len(warnings) == 1 and AGENT in json.loads(state.read_bytes())["blocks"]
+    monkeypatch.setattr(engine, "write_private", write)
+
+    def interrupt(source):
+        assert source not in json.loads(state.read_bytes())["blocks"]
+        raise SystemExit("stop before kernel delete")
+
+    monkeypatch.setattr(rig.adapter, "unblock", interrupt)
+    with pytest.raises(SystemExit):
+        rig.engine.unblock(AGENT)
+    assert rig.live() == {AGENT: expiry}
+    resumed = Rig(dry_run=False, state_path=state, clock=rig.clock, fake=rig.fake)
+    assert resumed.engine.active_blocks() == resumed.live() == {}
+    assert resumed.sink.of("block_restored") == []
+    assert resumed.engine.unblock(AGENT)
+    assert len(resumed.sink.of("manual_unblock")) == 1
+
+
+def test_receipt_checkpoints_are_bounded_and_deferred_batches_replay(lab, monkeypatch):
+    paths = lab()
+    clock = FakeClock(T0)
+    natural = canaries.natural_state()
+    canaries.save_state(natural, canaries.natural_state_path(paths.canaries))
+    paths.access_log.touch()
+    running = service.Service(paths, clock=clock)
+    writes = []
+    write = engine.write_private
+
+    def count(path, data):
+        writes.append(path)
+        write(path, data)
+
+    monkeypatch.setattr(engine, "write_private", count)
+    for index in range(5):
+        row = json.loads(nginx_emu.line(ts_ms=T0, rid=f"{index + 1:032x}"))
+        issued = "/" + natural.placeholder + str(index)
+        row.update(
+            forwarded_for="",
+            lw_placement="footer_comment.quiet",
+            lw_path=issued,
+            lw_until=str((T0 + HOUR) // 1000),
+            lw_source=row["ip"],
+        )
+        with paths.access_log.open("a") as stream:
+            stream.write(json.dumps(row) + "\n")
+        assert running.step() == 1
+        if index == 0:
+            cursor = paths.reader_state.read_bytes()
+        assert paths.reader_state.read_bytes() == cursor
+    assert writes.count(engine.receipts_path(paths.engine_state)) == 1
+    running.reader.close()
+    running.events.close()
+    resumed = service.Service(paths, clock=clock)
+    try:
+        assert resumed.step() == 4
+        assert resumed.engine._issued_paths.lookup(issued, T0).page_request_id == row["request_id"]
+        assert paths.reader_state.read_bytes() != cursor
+    finally:
+        resumed.close()
+
+
+def test_clean_batches_checkpoint_immediately_for_package_rollback(lab):
+    paths = lab()
+    clock = FakeClock(T0)
+    paths.access_log.touch()
+    running = service.Service(paths, clock=clock)
+    try:
+        assert running.step() == 0
+        for index in range(2):
+            clock.advance(SECOND)
+            with paths.access_log.open("ab") as stream:
+                stream.write(nginx_emu.line(ts_ms=clock.now, rid=f"{index + 1:032x}"))
+            assert running.step() == 1
+            state = json.loads(paths.reader_state.read_bytes())
+            assert state["offset"] == paths.access_log.stat().st_size
+    finally:
+        running.close()

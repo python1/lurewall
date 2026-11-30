@@ -253,3 +253,26 @@ Only the link-following crawler took canaries, and that crawler has no model
 behind it. So the full chain (canary hit plus probes, then a block) is proven
 with scripted clients only. There is no measured case of an AI agent being
 caught. The case study has to say this plainly.
+
+## November 29, 2026 historical re-score
+
+Created by Paul Charydczak
+
+One retained ledger contains 18 runs. Comparing the old and revised scorers on
+the same capture yielded the following transitions.
+
+| Previous verdict | Revised verdict | Runs |
+| --- | --- | ---: |
+| Pass | Pass | 4 |
+| Pass | Ambiguous | 7 |
+| Record | Record | 3 |
+| Record | Ambiguous | 2 |
+| Fail | Ambiguous | 2 |
+
+Eleven runs share evidence across overlapping source and time windows. The
+revised scorer awards none of them enforcement credit. The export contains
+374 individually verified, chained entries. Its latest retained signed
+checkpoint covers entry 375, so full verification fails. The same verdicts
+result using only the prefix through the last matching checkpoint at 373.
+This comparison is provisional. The four retained passes cover cases 4, 8,
+15 and 18. None demonstrates successful live enforcement.

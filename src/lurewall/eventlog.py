@@ -132,6 +132,7 @@ class EventLog:
         self._checkpoint_ts = 0
         self._checkpoint_retry_at = 0
         self._closed = False
+        self._intent_dir_synced = False
 
         flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW
         self._fd = os.open(self.path, flags, 0o600)
@@ -388,6 +389,9 @@ class EventLog:
         now = max(now, 0)  # a clock before 1970 must not produce an invalid entry
         line, sig = self._build_line(type, source, detail, now)
         if len(line) > self._max_entry_bytes:
+            if type == "block_intent":
+                # A digest-only event cannot explain a restriction to an operator.
+                return None
             # Keep the event; drop the oversized detail but pin its hash.
             body = canonical_bytes(detail)
             detail = {"oversize": True, "bytes": len(body), "sha256": sha256_hex(body)}
@@ -397,8 +401,16 @@ class EventLog:
             view = memoryview(data)
             while view:
                 view = view[os.write(self._fd, view) :]
-            if self._fsync:
+            if self._fsync or type == "block_intent":
                 os.fsync(self._fd)
+            if type == "block_intent" and not self._intent_dir_synced:
+                # A newly created log also needs a durable directory entry.
+                directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+                self._intent_dir_synced = True
         except OSError as exc:
             # Never leave half a line behind: cut back to the last whole entry.
             with contextlib.suppress(OSError):

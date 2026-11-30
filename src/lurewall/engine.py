@@ -50,7 +50,7 @@ from lurewall.canaries import counts_toward_block, family_of, refuse_git_work_tr
 from lurewall.collector import Observation
 from lurewall.engineconfig import EngineConfig, Network
 from lurewall.logreader import Sink
-from lurewall.nft import ReconcileReport
+from lurewall.nft import NftAdapter, ReconcileReport
 from lurewall.pathbindings import MAX_STATE_BYTES as MAX_RECEIPTS_BYTES
 from lurewall.pathbindings import Issuance, IssuedPaths
 from lurewall.sigconfig import MIN_DISTINCT_ATTACK_SIGNALS
@@ -79,6 +79,8 @@ ALREADY_BLOCKED = "already_blocked"
 
 class Adapter(Protocol):
     """What enforces a block. The engine knows nothing else about it."""
+
+    def observe(self, source: str, expiry_ms: int) -> str: ...
 
     def block(self, source: str, expiry_ms: int) -> None: ...
 
@@ -179,9 +181,12 @@ class Engine:
         self._history: OrderedDict[str, tuple[int, int]] = OrderedDict()
         self._alert_raised: int | None = None
         self._dirty = False
+        self._unblock_save_warning: str | None = None
         self._last_save = 0
         # Blocks decided but not yet in place because the adapter failed.
         self._pending: set[str] = set()
+        self._unrecorded: set[str] = set()
+        self._intent_warning_at: int | None = None
         self._last_reconciled_ms: int | None = None
         self._reconcile_retry: tuple[int, int] | None = None  # last attempt end, delay
         if self._state_path is not None:
@@ -261,7 +266,7 @@ class Engine:
             if block is None or not block.enforced:
                 self._pending.discard(source)
             elif self._apply(source, block.expiry, retry=True):
-                self._sink.append("block_applied", source, {"expiry_ms": block.expiry})
+                self._record_outcome("block_applied", source, block.expiry, applied=True)
         if self._reconcile_retry is not None:
             # Give the backend the full delay after per-source retries too.
             _, delay = self._reconcile_retry
@@ -290,7 +295,13 @@ class Engine:
             if block.enforced and source not in protected
         }
         try:
-            report = self._adapter.reconcile(wanted)
+            if isinstance(self._adapter, NftAdapter):
+                report = self._adapter.reconcile(wanted, authorize=self._authorize_reconcile)
+            elif not wanted or self._authorize_reconcile(wanted):
+                report = self._adapter.reconcile(wanted)
+            else:
+                # Older adapters cannot promise a removal-only reconciliation.
+                return None
         except Exception as exc:
             self._adapter_failed("reconcile", None, exc)
             if self._reconcile_retry is None:
@@ -317,8 +328,8 @@ class Engine:
             self._save(now, force=True)
         for element, reason in report.removed:
             self._sink.append("enforcement_removed", None, {"element": element, "reason": reason})
-        for source in report.restored:
-            self._sink.append("block_restored", source, {"expiry_ms": wanted[source]})
+        self._unrecorded.intersection_update(wanted)
+        self._record_reconciliation(wanted, report.restored, first_or_retry)
         if first_or_retry or protected or report.removed or report.restored:
             self._sink.append(
                 "reconcile",
@@ -331,6 +342,34 @@ class Engine:
             )
         return report
 
+    def _authorize_reconcile(self, planned: dict[str, int]) -> bool:
+        targets = sorted(planned.items())
+        # An empty batch authorizes attaching an empty chain at startup.
+        return all(
+            self._write_intent(None, {"action": "reconcile", "targets": dict(targets[i : i + 64])})
+            for i in range(0, max(1, len(targets)), 64)
+        )
+
+    def _record_reconciliation(
+        self, wanted: dict[str, int], restored: list[str], first: bool
+    ) -> None:
+        restored_sources = set(restored)
+        sources = set(wanted) if first else restored_sources | self._unrecorded
+        observed = {}
+        if sources and isinstance(self._adapter, NftAdapter):
+            try:
+                observed = self._adapter.observations({s: wanted[s] for s in sources})
+            except Exception:
+                observed = dict.fromkeys(sources, "unknown")
+        for source in sorted(sources):
+            detail = {"observed": observed[source]} if source in observed else {}
+            if source in restored_sources:
+                self._record_outcome(
+                    "block_restored", source, wanted[source], applied=True, **detail
+                )
+            else:
+                self._record_outcome("block_reconciled", source, wanted[source], **detail)
+
     def _adapter_failed(self, action: str, source: str | None, exc: Exception) -> None:
         # The exception's type only: its text can quote what nft was given.
         self._sink.append(
@@ -340,8 +379,44 @@ class Engine:
             rollup_key=action,
         )
 
+    def _write_intent(self, source: str | None, detail: dict) -> bool:
+        try:
+            receipt = self._sink.append("block_intent", source, detail)
+        except OSError:
+            receipt = None
+        if receipt is not None:
+            self._intent_warning_at = None
+            return True
+        now = self._clock()
+        if self._intent_warning_at is None or not 0 <= now - self._intent_warning_at < 60_000:
+            self._alert_out("Restriction withheld: signed intent could not be recorded")
+            self._intent_warning_at = now
+        return False
+
+    def _record_outcome(self, kind: str, source: str, expiry: int, **detail: object) -> None:
+        # Source and absolute expiry identify the restriction across retries and restarts.
+        detail["expiry_ms"] = expiry
+        observe = getattr(self._adapter, "observe", None)
+        if observe is not None and "observed" not in detail:
+            try:
+                detail["observed"] = observe(source, expiry)
+            except Exception:
+                detail["observed"] = "unknown"
+        try:
+            recorded = self._sink.append(kind, source, detail)
+        except OSError:
+            recorded = None
+        if recorded is None:
+            if source in self._blocks:
+                self._unrecorded.add(source)
+            self._alert_out("Firewall outcome could not be recorded; check live state")
+        else:
+            self._unrecorded.discard(source)
+
     def _apply(self, source: str, expiry: int, *, retry: bool = False) -> bool:
         """Hand a block to the adapter. A failure is logged and retried on tick."""
+        if retry and not self._write_intent(source, {"expiry_ms": expiry, "action": "retry"}):
+            return False
         try:
             self._adapter.block(source, expiry)
         except Exception as exc:
@@ -351,6 +426,13 @@ class Engine:
             return False
         self._pending.discard(source)
         return True
+
+    def commit_batch(self) -> bool:
+        """Persist dirty evidence before the reader advances its durable cursor."""
+        self._save(self._clock())
+        return self._state_path is None or not (
+            self._dirty or (self._issued_paths is not None and self._issued_paths.dirty)
+        )
 
     def close(self) -> None:
         self._save(self._clock(), force=True)
@@ -365,10 +447,22 @@ class Engine:
     def unblock(self, source: str) -> bool:
         """Forget a block and retry if the backend could not remove its live entry."""
         source = _checked_source(source)
-        now = self._clock()
-        block = self._blocks.pop(source, None)
+        if self._state_path is not None and (
+            source in self._blocks or source in self._hits or self._dirty
+        ):
+            snapshot = self._snapshot()
+            snapshot["blocks"].pop(source, None)
+            snapshot["hits"].pop(source, None)
+            try:
+                write_private(self._state_path, json.dumps(snapshot, sort_keys=True).encode())
+            except OSError:
+                self._warn_unblock_save(source)
+                return False
+            self._dirty = False
+        self._blocks.pop(source, None)
         self._pending.discard(source)
-        had_hit = self._hits.pop(source, None) is not None
+        self._unrecorded.discard(source)
+        self._hits.pop(source, None)
         self._tracker.forget_attack(source)
         for request_id in self._issued_by.pop(source, ()):
             self._issued.pop(request_id, None)
@@ -376,22 +470,34 @@ class Engine:
             self._served.pop(key)
         if self._issued_paths is not None:
             self._issued_paths.forget(source)
-        if block is not None or had_hit:
-            # A restart must not restore the released block even if nft is unavailable.
-            self._dirty = True
-            self._save(now, force=True)
+            # A cleared issuance must also stay cleared after a successful release.
+            if self._state_path is not None and self._issued_paths.dirty:
+                try:
+                    self._save(self._clock(), force=True)
+                except OSError:
+                    self._warn_unblock_save(source)
+                    return False
+        self._unblock_save_warning = None
         if self._enforcing:
             try:
                 self._adapter.unblock(source)
             except Exception as exc:
                 self._adapter_failed("manual_unblock", source, exc)
                 return False
-        self._sink.append(
-            "manual_unblock",
-            source,
-            {"outcome": "unblocked" if self._enforcing else "cleared_local_state"},
-        )
+        try:
+            self._sink.append(
+                "manual_unblock",
+                source,
+                {"outcome": "unblocked" if self._enforcing else "cleared_local_state"},
+            )
+        except OSError:
+            self._alert_out("Manual release outcome could not be recorded")
         return True
+
+    def _warn_unblock_save(self, source: str) -> None:
+        if self._unblock_save_warning != source:
+            self._alert_out("Manual release state could not be saved")
+            self._unblock_save_warning = source
 
     def has_counted_hit(self, source: str, now_ms: int | None = None) -> bool:
         now = self._clock() if now_ms is None else now_ms
@@ -672,12 +778,8 @@ class Engine:
             "expiry_ms": expiry,
             "normal_browsing": view.normal_browsing,
         }
-        if enforced:
-            # The decision is logged whether or not the adapter managed it.
-            self._sink.append("block", source, {**detail, "applied": self._apply(source, expiry)})
-        else:
-            reason = "dry_run" if self.config.dry_run else "log_only_adapter"
-            self._sink.append("would_block", source, {**detail, "reason": reason})
+        if enforced and not self._write_intent(source, {**detail, "action": "block"}):
+            return Decision("intent_unavailable", source)
         self._blocks[source] = _Block(start=now, expiry=expiry, ttl=ttl, enforced=enforced)
         self._history[source] = (ttl, expiry)
         self._history.move_to_end(source)
@@ -687,6 +789,14 @@ class Engine:
         self._tracker.forget_attack(source)
         self._dirty = True
         self._save(now, force=True)
+        # The signed intent and restart state precede the external side effect.
+        if enforced:
+            self._record_outcome(
+                "block", source, expiry, **detail, applied=self._apply(source, expiry)
+            )
+        else:
+            reason = "dry_run" if self.config.dry_run else "log_only_adapter"
+            self._sink.append("would_block", source, {**detail, "reason": reason})
         return Decision(BLOCK if enforced else WOULD_BLOCK, source, ttl, expiry)
 
     def _ttl(self, source: str, normal_browsing: bool, now: int) -> int:
@@ -705,6 +815,7 @@ class Engine:
         due = [source for source, block in self._blocks.items() if block.expiry <= now]
         for source in due:
             block = self._blocks.pop(source)
+            self._unrecorded.discard(source)
             self._pending.discard(source)
             if block.enforced and self._enforcing:
                 try:
@@ -712,11 +823,20 @@ class Engine:
                 except Exception as exc:
                     # The entry's own timeout and the sweeper still remove it.
                     self._adapter_failed("unblock", source, exc)
-            self._sink.append(
-                "block_expired",
-                source,
-                {"ttl_ms": block.ttl, "expiry_ms": block.expiry, "enforced": block.enforced},
-            )
+            if block.enforced and self._enforcing:
+                self._record_outcome(
+                    "block_expired", source, block.expiry, ttl_ms=block.ttl, enforced=True
+                )
+            else:
+                self._sink.append(
+                    "block_expired",
+                    source,
+                    {
+                        "ttl_ms": block.ttl,
+                        "expiry_ms": block.expiry,
+                        "enforced": block.enforced,
+                    },
+                )
             # In dry-run the source kept sending while "blocked". None of that
             # may carry over: after a real block there would be nothing. What
             # it sent after the block ended is new evidence and stays.
@@ -833,6 +953,11 @@ def write_private(path: Path, data: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_name, path)
+        parent_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
     except BaseException:
         if os.path.exists(temp_name):
             os.unlink(temp_name)
